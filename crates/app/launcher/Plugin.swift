@@ -73,12 +73,64 @@ private struct Frames {
     }
 }
 
+/// コマを Dock のスナップショットと同じ画素形式・大きさに変換しておいて描くビュー。
+/// Dock はタイルを RGBAf16 のビットマップに描かせるので、8bit のコマのままだと毎コマ変換と縮小が走る(sample で確認)。
+/// 変換済みのコマを描くと補助プロセスの CPU が約 35% 減った(同時に並べた A/B、入れ替えても同じ傾向)
+final class FrameView: NSView {
+    /// 変換済みのコマの合計の上限。超える長い GIF は変換せず、元のコマをそのまま描く(従来どおり)
+    static let budgetBytes = 32 * 1024 * 1024
+    var images: [NSImage] = [] { didSet { converted = [:]; key = nil } }
+    var index = 0
+    private var key: String?
+    private var converted: [Int: CGImage] = [:]
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard index < images.count, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        if let cg = convertedFrame(for: ctx) {
+            ctx.interpolationQuality = .none
+            ctx.draw(cg, in: bounds)
+        } else if let cg = images[index].cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            ctx.interpolationQuality = .high
+            ctx.draw(cg, in: Self.fit(cg, in: bounds))
+        }
+    }
+
+    private func convertedFrame(for ctx: CGContext) -> CGImage? {
+        let device = ctx.convertToDeviceSpace(bounds).integral
+        let width = Int(device.width), height = Int(device.height)
+        let bpc = ctx.bitsPerComponent, bpp = ctx.bitsPerPixel
+        guard width > 0, height > 0, bpc > 0, let space = ctx.colorSpace,
+              images.count * width * height * bpp / 8 <= Self.budgetBytes else { return nil }
+        let info = ctx.bitmapInfo.rawValue
+        // タイルの大きさや Dock の描き先の形式が変わったら作り直す
+        let newKey = "\(width)x\(height) \(bpc) \(bpp) \(info) \(space.name.map { $0 as String } ?? "?")"
+        if newKey != key {
+            key = newKey
+            converted = [:]
+        }
+        if let done = converted[index] { return done }
+        guard let target = CGContext(data: nil, width: width, height: height, bitsPerComponent: bpc, bytesPerRow: 0, space: space, bitmapInfo: info),
+              let cg = images[index].cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        target.interpolationQuality = .high
+        target.draw(cg, in: Self.fit(cg, in: CGRect(x: 0, y: 0, width: width, height: height)))
+        converted[index] = target.makeImage()
+        return converted[index]
+    }
+
+    /// 縦横比を保って枠の中央に収める
+    private static func fit(_ image: CGImage, in rect: CGRect) -> CGRect {
+        let scale = min(rect.width / CGFloat(image.width), rect.height / CGFloat(image.height))
+        let size = CGSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+        return CGRect(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2, width: size.width, height: size.height)
+    }
+}
+
 /// Dock がピン留めのタイルのために読み込むプラグイン。画像は起動用アプリの Info.plist の DMTileImage を読む。
 /// DockMorph が画像を差し替えたら、次の周回で読み直す(Dock の再起動は要らない)
 @objc(DMAnimTilePlugin)
 final class DMAnimTilePlugin: NSObject, NSDockTilePlugIn {
     private var tile: NSDockTile?
-    private let view = NSImageView()
+    private let view = FrameView()
     private var frames: Frames?
     private var index = 0
     private var loadedDate: Date?
@@ -110,7 +162,6 @@ final class DMAnimTilePlugin: NSObject, NSDockTilePlugIn {
             stopObserving()
             return
         }
-        view.imageScaling = .scaleProportionallyUpOrDown
         dockTile.contentView = view
         reloadIfChanged()
         if observers.isEmpty { observeVisibility() }
@@ -157,6 +208,7 @@ final class DMAnimTilePlugin: NSObject, NSDockTilePlugIn {
         loadedDate = date
         frames = Frames(url: imageURL)
         index = 0
+        view.images = frames?.images ?? []
         if frames == nil { NSLog("DockMorph: cannot read the tile image: \(imageURL.path)") }
     }
 
@@ -186,7 +238,7 @@ final class DMAnimTilePlugin: NSObject, NSDockTilePlugIn {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.step(gen) }
             return
         }
-        view.image = frames.images[index]
+        view.index = index
         tile.display()
         let delay = frames.delays[index]
         index = (index + 1) % frames.images.count

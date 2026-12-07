@@ -1,6 +1,6 @@
 use dockmorph_core::{l, lang, tr, DockMorph, Language, Mode, TileState};
 use crate::assets::icon;
-use crate::gif::Gifs;
+use crate::gif::{GifLayer, Gifs};
 use crate::store::{clock, BannerAction, DockJob, Item, Level, Store};
 use crate::theme::Theme;
 use crate::{login, updater};
@@ -8,10 +8,11 @@ use crate::{AddApp, CloseWindow, SyncNow};
 
 use std::sync::Arc;
 use gpui::{
-    deferred, div, img, linear_color_stop, linear_gradient, prelude::*, px, svg, AnyElement, BoxShadow, ClickEvent, Context, MouseDownEvent, Div,
+    deferred, div, img, linear_color_stop, linear_gradient, prelude::*, px, svg, AnyElement, AnyView, BoxShadow, ClickEvent, Context, MouseDownEvent, Div,
     ElementId, Entity, ExternalPaths, FocusHandle, FontWeight, Hsla, PathPromptOptions, Pixels, PromptButton, PromptLevel, SharedString, Stateful,
-    Subscription, Window, point,
+    StyleRefinement, Subscription, WeakEntity, Window, point,
 };
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 // gpui の img() が読める形式。NSImage はもっと多く読めるが、プレビューできないものは受け付けない
@@ -49,6 +50,9 @@ pub struct MainView {
     picking: bool,
     language_menu_open: bool,
     gifs: Gifs,
+    sidebar_view: Entity<SidebarView>,
+    content_view: Entity<ContentView>,
+    gif_layer: Entity<GifLayer>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -66,19 +70,48 @@ impl MainView {
                 cx.notify();
             }),
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            // サイドバーと本文はキャッシュするビューなので、この画面の状態が変わったら描き直させる
+            cx.observe_self(|this, cx| {
+                this.sidebar_view.update(cx, |_, cx| cx.notify());
+                this.content_view.update(cx, |_, cx| cx.notify());
+            }),
         ];
         let pane = Self::default_pane(store.read(cx));
         let focus = cx.focus_handle();
         window.focus(&focus);
-        MainView { store, pane, pending_app: None, pending_app_icon: None, pending_image: None, picking: false, language_menu_open: false, gifs: Gifs::new(), focus, _subscriptions: subscriptions }
+        let main = cx.weak_entity();
+        let gifs = Gifs::new();
+        let sidebar_view = cx.new(|_| SidebarView { main: main.clone() });
+        let content_view = cx.new(|_| ContentView { main, gifs: gifs.clone() });
+        let gif_layer = cx.new(|cx| GifLayer::new(gifs.clone(), cx));
+        MainView {
+            store,
+            pane,
+            pending_app: None,
+            pending_app_icon: None,
+            pending_image: None,
+            picking: false,
+            language_menu_open: false,
+            gifs,
+            sidebar_view,
+            content_view,
+            gif_layer,
+            focus,
+            _subscriptions: subscriptions,
+        }
     }
 
-    /// 登録画像のプレビュー。GIF は gpui に任せず自前でコマを選ぶ(gif.rs)
-    fn picture(&self, path: &Path, id: impl Into<ElementId>, size: f32, radius: f32, cx: &mut Context<Self>) -> AnyElement {
-        match self.gifs.source(path, |v: &mut MainView| &v.gifs, cx) {
+    /// サイドバーの登録画像。GIF は最初のコマだけ出す(動かすと一覧の分だけ描き直しが増える)
+    fn still_picture(&self, path: &Path, id: impl Into<ElementId>, size: f32, radius: f32, cx: &mut Context<Self>) -> AnyElement {
+        match self.gifs.still(path, cx.entity_id(), cx) {
             Some(src) => img(src).id(id).size(px(size)).flex_none().rounded(px(radius)).into_any_element(),
             None => div().size(px(size)).flex_none().into_any_element(),
         }
+    }
+
+    /// 本文の登録画像のプレビュー。GIF は gpui に任せず自前でコマを選び、最上層で描く(gif.rs)
+    fn picture(&self, path: &Path, id: impl Into<ElementId>, size: f32, radius: f32, cx: &mut Context<Self>) -> AnyElement {
+        self.gifs.animated(path, id, size, radius, cx.entity_id(), cx)
     }
 
     fn default_pane(store: &Store) -> Pane {
@@ -465,7 +498,7 @@ impl MainView {
                     .cursor_pointer()
                     .when(selected, |d| d.bg(selected_bg))
                     .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
-                    .child(self.picture(&item.entry.icon_path, ("row-icon", i), 28., 7., cx))
+                    .child(self.still_picture(&item.entry.icon_path, ("row-icon", i), 28., 7., cx))
                     .child(
                         div()
                             .flex()
@@ -1268,14 +1301,13 @@ impl Render for MainView {
             (None, Pane::Settings) => tr("設定", "Settings").into(),
             (None, _) => tr("アプリを追加", "Add App").into(),
         };
-        let body = match (&item, &self.pane) {
-            (Some(i), _) => self.entry_pane(i, &t, cx),
-            (None, Pane::Settings) => self.settings_pane(&t, cx),
-            (None, _) => self.add_pane(&t, cx),
-        };
         let accent = t.accent;
+        let live: HashSet<PathBuf> =
+            self.store.read(cx).items.iter().map(|i| i.entry.icon_path.clone()).chain(self.pending_image.clone()).collect();
+        self.gifs.retain(&live, window, cx);
 
-        let root = div()
+        // GIF のコマ送りでは最上層とこのルートだけが描き直され、サイドバーと本文はキャッシュから使い回される
+        div()
             .track_focus(&self.focus)
             .key_context("MainView")
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
@@ -1288,7 +1320,7 @@ impl Render for MainView {
             .text_color(t.text)
             .text_size(px(13.))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.drop_paths(paths.paths(), cx)))
-            .child(self.sidebar(&t, cx))
+            .child(AnyView::from(self.sidebar_view.clone()).cached(StyleRefinement::default().w(px(SIDEBAR_WIDTH)).flex_none().h_full()))
             .child(
                 div()
                     .flex()
@@ -1307,14 +1339,9 @@ impl Render for MainView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
                     )
-                    .child(
-                        div()
-                            .id("content")
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .child(div().px(px(28.)).pt(px(8.)).pb(px(28.)).max_w(px(860.)).child(body)),
-                    ),
+                    .child(AnyView::from(self.content_view.clone()).cached(StyleRefinement::default().flex_1().w_full().min_h(px(0.)))),
             )
+            .child(self.gif_layer.clone())
             // ファイルを持ってきている間だけ、ウィンドウ全体を受け口として縁取る
             .child(
                 div()
@@ -1325,9 +1352,51 @@ impl Render for MainView {
                     .border_color(gpui::transparent_black())
                     .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(accent).bg(Theme::tint(accent, 0.06))),
             )
-            .children(self.banner(&t, cx));
-        self.gifs.finish_frame(window, cx);
-        root
+            .children(self.banner(&t, cx))
+    }
+}
+
+/// サイドバー。中身は MainView が作る。キャッシュして使い回すため別のビューにしている
+struct SidebarView {
+    main: WeakEntity<MainView>,
+}
+
+impl Render for SidebarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::for_appearance(window.appearance());
+        self.main.update(cx, |main, cx| main.sidebar(&t, cx).into_any_element()).expect("the main view owns this view")
+    }
+}
+
+/// 右側の本文(スクロールする部分)。中身は MainView が作る。キャッシュして使い回すため別のビューにしている
+struct ContentView {
+    main: WeakEntity<MainView>,
+    gifs: Gifs,
+}
+
+impl Render for ContentView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::for_appearance(window.appearance());
+        self.gifs.clear_placements();
+        self.main
+            .update(cx, |main, cx| {
+                let item = match &main.pane {
+                    Pane::Entry(id) => main.store.read(cx).item(id).cloned(),
+                    Pane::Add | Pane::Settings => None,
+                };
+                let body = match (&item, &main.pane) {
+                    (Some(i), _) => main.entry_pane(i, &t, cx),
+                    (None, Pane::Settings) => main.settings_pane(&t, cx),
+                    (None, _) => main.add_pane(&t, cx),
+                };
+                div()
+                    .id("content")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .child(div().px(px(28.)).pt(px(8.)).pb(px(28.)).max_w(px(860.)).child(body))
+                    .into_any_element()
+            })
+            .expect("the main view owns this view")
     }
 }
 

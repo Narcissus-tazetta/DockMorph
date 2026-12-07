@@ -17,6 +17,7 @@ use std::process::Command;
 pub mod lang;
 mod dock_ax;
 mod settings;
+mod signing;
 pub use lang::{tr, Language};
 pub use settings::Settings;
 
@@ -643,7 +644,10 @@ impl DockMorph {
                     let applied = applied.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.);
                     launched.timeIntervalSince1970() < applied
                 });
-                is_pinned || running_since_before
+                // 動くタイルにまとまって起動中なら、起動中のタイルは起動用アプリのものなので本物の古いアイコンは Dock に出ない。
+                // ここで更新を促すと、Dock の再起動でそのタイル自身を分けさせることになる
+                let running_stale = running_since_before && self.tile_state(entry) != Some(TileState::Joined);
+                is_pinned || running_stale
             })
             .collect()
     }
@@ -1275,15 +1279,15 @@ impl DockMorph {
         // 画像を中に置いていた以前の起動用アプリの Contents/Resources/tile-image は消さない。Dock は読み込み済みの
         // 古いプラグインを Dock の再起動まで使い続け、古いプラグインはそこを読むので、消すとタイルが止まる
         // 雛形の入れ替えで実行ファイルが変わったときも署名し直す
-        let signed = Command::new("/usr/bin/codesign").arg("--verify").arg(launcher).output()
-            .context(tr("codesign を実行できません", "Cannot run codesign"))?.status.success();
-        if changed || !signed {
+        // ad-hoc で署名していた起動用アプリも、ここで一度だけこの Mac の証明書で署名し直す(許可はこの 1 回だけ外れる)
+        let signer = signing::Signer::load_or_create(&self.home.join("Signing"))?;
+        if changed || !signer.signed(launcher)? {
             // codesign は Icon\r や FinderInfo の付いたバンドルを署名しないので、付け直しの前に一度外す
             if Self::has_custom_icon(launcher) {
                 Self::clear_icon(launcher)?;
             }
             // 中のプラグインは雛形の署名のまま触らない。Dock が読み込み中のプラグインの実体を書き換えないため
-            Self::run(Command::new("/usr/bin/codesign").args(["--force", "-s", "-"]).arg(launcher))?;
+            signer.sign(launcher)?;
         }
         // プラグインが読み込まれるまでの間や、読み込まれなかったときに出る静止画。Icon\r は署名の対象外
         Self::apply_icon(&entry.icon_path, launcher)?;

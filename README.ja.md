@@ -52,6 +52,12 @@ DockMorph のプレビュー版は Apple Silicon 搭載の Mac 向けです。�
 
 [GitHub Releases](https://github.com/Narcissus-tazetta/DockMorph/releases) から `DockMorph-macos-vX.Y.Z.dmg` をダウンロードして開き、`DockMorph.app` を **アプリケーション** にドラッグします。
 
+[Homebrew](https://brew.sh) でも入れられます。
+
+```bash
+brew install --cask narcissus-tazetta/tap/dockmorph
+```
+
 ### 初回起動の警告
 
 DockMorph は公証されていないため、初回の起動を macOS が止めることがあります。開こうとしたあと、**システム設定 → プライバシーとセキュリティ** で DockMorph の **このまま開く** を選んでください。
@@ -65,7 +71,7 @@ DockMorph は公証されていないため、初回の起動を macOS が止め
 ## アンインストール
 
 1. **設定 → すべて元に戻して終了** を押します。登録したすべてのアプリが元のアイコンに戻り、Dock の動くタイルと起動用アプリが外れ、ログイン項目からも外れてから、DockMorph が終了します(CLI では `dockmorph remove-all`)。
-2. `DockMorph.app` をゴミ箱に入れます。
+2. `DockMorph.app` をゴミ箱に入れます。Homebrew で入れた場合は、代わりに `brew uninstall --cask dockmorph` を実行します。
 3. 登録と画像を消すなら、`~/Library/Application Support/DockMorph/` も消します。
 
 手順 1 を飛ばして DockMorph.app を消すと、付けたアイコン・Dock にピン留めした起動用アプリ・起動用アプリが受け持ったリンクの既定が残ります。その場合は DockMorph を入れ直して手順 1 を行ってください。

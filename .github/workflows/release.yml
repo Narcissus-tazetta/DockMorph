@@ -58,6 +58,17 @@ jobs:
                     --title "v${{ inputs.version }}" \
                     --notes-file "release-notes/v${{ inputs.version }}.md"
 
+            # appcast は配布物が公開された後に push する。先に出すと、まだ無い zip を取りに行く更新が走る
+            - name: Commit appcast
+              run: |
+                  git config user.name github-actions
+                  git config user.email github-actions@github.com
+                  git add docs/appcast.xml
+                  git commit -m "chore: update appcast v${{ inputs.version }}"
+                  git pull --rebase origin main
+                  git push origin HEAD:main
+
+            # cask は失敗しても appcast の更新を止めないよう最後に置く
             - name: Publish Homebrew cask
               env:
                   HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
@@ -68,13 +79,3 @@ jobs:
                     exit 0
                   fi
                   scripts/publish-homebrew-cask.sh "${{ inputs.version }}"
-
-            # appcast は配布物が公開された後に push する。先に出すと、まだ無い zip を取りに行く更新が走る
-            - name: Commit appcast
-              run: |
-                  git config user.name github-actions
-                  git config user.email github-actions@github.com
-                  git add docs/appcast.xml
-                  git commit -m "chore: update appcast v${{ inputs.version }}"
-                  git pull --rebase origin main
-                  git push origin HEAD:main

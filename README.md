@@ -52,6 +52,12 @@ DockMorph is available as a preview for Apple Silicon Macs. It has been tested o
 
 Download `DockMorph-macos-vX.Y.Z.dmg` from [GitHub Releases](https://github.com/Narcissus-tazetta/DockMorph/releases), open it, and drag `DockMorph.app` to **Applications**.
 
+Or install it with [Homebrew](https://brew.sh):
+
+```bash
+brew install --cask narcissus-tazetta/tap/dockmorph
+```
+
 ### First-launch warning
 
 DockMorph is not notarized, so macOS may block the first launch. After trying to open it, choose **Open Anyway** for DockMorph in **System Settings → Privacy & Security**.
@@ -65,7 +71,7 @@ Releases are ad-hoc signed, so macOS treats each update as a different app and r
 ## Uninstall
 
 1. Choose **Settings → Restore Everything and Quit**. DockMorph restores the original icons of all registered apps, removes the animated Dock tiles and launcher apps, removes itself from Login Items, and then quits (`dockmorph remove-all` on the CLI).
-2. Move `DockMorph.app` to the Trash.
+2. Move `DockMorph.app` to the Trash. If you installed it with Homebrew, run `brew uninstall --cask dockmorph` instead.
 3. To delete registrations and images, also delete `~/Library/Application Support/DockMorph/`.
 
 If you delete DockMorph.app without step 1, the custom icons, the launcher apps pinned to the Dock, and the link handlers the launchers took over stay behind. Reinstall DockMorph and do step 1 to clean them up.

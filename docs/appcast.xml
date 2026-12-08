@@ -3,6 +3,23 @@
     <channel>
         <title>DockMorph</title>
         <item>
+            <title>0.1.1</title>
+            <pubDate>Tue, 08 Dec 2026 09:53:31 +0900</pubDate>
+            <link>https://github.com/Narcissus-tazetta/DockMorph</link>
+            <sparkle:version>101</sparkle:version>
+            <sparkle:shortVersionString>0.1.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[- Animated Dock tiles use less CPU, and they pause while the Dock is hidden, for example while you use an app in full screen.
+- The DockMorph window uses less CPU while it shows GIFs. The app list in the sidebar now shows the first frame of each GIF.
+- Opening DockMorph while it is already running shows its window instead of starting a second copy.
+- DockMorph no longer asks you to refresh the Dock for an app that is running in its animated tile. Refreshing the Dock would have split that tile.
+
+Launchers are now signed with a certificate DockMorph creates on your Mac, so permissions you give to an app opened through its launcher stay after later updates. After updating, grant Accessibility to DockMorph again. This update also signs the launchers again once, so grant again any permission, such as Accessibility or Screen Recording, that you gave to an app opened through its launcher.
+]]></description>
+            <enclosure url="https://github.com/Narcissus-tazetta/DockMorph/releases/download/v0.1.1/DockMorph-macos-v0.1.1.zip" length="5114208" type="application/octet-stream" sparkle:edSignature="TgEOPnotpchjYa0nBnz670Bps3NsWNFSxKrjM+qK9QBcpjS+ACLagf6c4ePs2iFlHAXPpuphGDuG3ljlFQUSDg=="/>
+        </item>
+        <item>
             <title>0.1.0</title>
             <pubDate>Sat, 21 Nov 2026 16:28:35 +0000</pubDate>
             <link>https://github.com/Narcissus-tazetta/DockMorph</link>

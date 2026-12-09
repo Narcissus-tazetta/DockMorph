@@ -830,7 +830,7 @@ impl MainView {
                 tile("sync", if on { t.green } else { t.accent }, 28.),
                 tr("直接開かれたら知らせる", "Notify when opened directly"),
                 if on {
-                    tr("本物が起動用アプリを通さずに開かれたら(ファイルのダブルクリックやターミナルからの起動など)、通知とこの画面で知らせます。アプリは終了させません。「まとめ直す」を押すと、終了して起動用アプリから開き直します。このアプリ用のリンク(会議リンクなど)は起動用アプリが受け取るので、はじめから 1 つのタイルで開きます(DockMorph の常駐中だけ働きます)", "If the real app is opened without the launcher app (for example by double-clicking a file or from Terminal), DockMorph notifies you here and in Notification Center. It does not quit the app. \"Rejoin\" quits it and reopens it from the launcher app. Links for this app (such as meeting links) are received by the launcher app, so they open in a single tile from the start (works only while DockMorph is running)")
+                    tr("タイルが分かれたときに、この画面と通知センターで知らせます。自動でまとめ直す設定がオンの場合は、先に開き直しを試みます", "DockMorph reports split tiles here and in Notification Center. If automatic rejoining is enabled, DockMorph tries reopening the app first.")
                 } else {
                     tr("オフです。本物が直接開かれても知らせません。分かれたタイルはこの画面とメニューバーの「まとめ直す」で戻せます", "Off. DockMorph does not notify you when the real app is opened directly. \"Rejoin\" in this window or the menu bar restores split tiles")
                 },
@@ -838,6 +838,24 @@ impl MainView {
             );
             let b = button("auto-rejoin", if on { tr("オフにする", "Turn Off") } else { tr("オンにする", "Turn On") }, None, Kind::Normal, idle, t).when(idle, |d| {
                 d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.store.update(cx, |s, cx| s.set_auto_rejoin(&auto_id, !on, cx))))
+            });
+            with_button(row, b)
+        });
+        let restart_id = id.clone();
+        let restart_row = item.entry.animation.as_ref().filter(|a| a.direct).map(|a| {
+            let enabled = a.restart_on_split;
+            let row = setting_row(
+                tile("sync", if enabled { t.green } else { t.accent }, 28.),
+                tr("起動直後に自動でまとめ直す", "Rejoin automatically after launch"),
+                tr("タイルが分かれたら、このアプリを通常終了して起動用アプリから開き直します。開いた書類・リンク・起動引数は引き継がれません。DockMorph の常駐中に働きます", "When the tile splits at startup, DockMorph quits the app normally and reopens it through the launcher. Documents, links, and launch arguments are not carried over. Works while DockMorph is running."),
+                t,
+            );
+            let label = if enabled { tr("自動まとめ直しをオフ", "Disable Auto-Rejoin") } else { tr("自動まとめ直しをオン", "Enable Auto-Rejoin") };
+            let b = button("restart-on-split", label, None, Kind::Normal, idle, t).when(idle, |d| {
+                let accent = t.accent;
+                d.tab_index(0)
+                    .focus(move |s| s.bg(Theme::tint(accent, 0.24)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.store.update(cx, |s, cx| s.set_restart_on_split(&restart_id, !enabled, cx))))
             });
             with_button(row, b)
         });
@@ -874,6 +892,7 @@ impl MainView {
                 refresh_row,
                 Some(anim_row),
                 auto_row,
+                restart_row,
                 split_row,
                 ax_row,
                 Some(setting_row(
@@ -1309,6 +1328,19 @@ impl Render for MainView {
         // GIF のコマ送りでは最上層とこのルートだけが描き直され、サイドバーと本文はキャッシュから使い回される
         div()
             .track_focus(&self.focus)
+            .tab_group()
+            .tab_stop(false)
+            .on_key_down(|event, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if event.keystroke.key == "tab" && !(modifiers.control || modifiers.alt || modifiers.platform || modifiers.function) {
+                    if modifiers.shift {
+                        window.focus_prev();
+                    } else {
+                        window.focus_next();
+                    }
+                    cx.stop_propagation();
+                }
+            })
             .key_context("MainView")
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
             .on_action(cx.listener(|this, _: &SyncNow, _, cx| this.store.update(cx, |s, cx| s.sync(true, cx))))

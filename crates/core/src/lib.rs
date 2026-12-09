@@ -59,9 +59,11 @@ pub struct Animation {
     /// ファイルの作成日時は ditto が雛形のものを引き継ぐので使えない
     #[serde(default)]
     pub created: u64,
-    /// 本物が起動用アプリを通さずに開かれたら、DockMorph が自動で開き直す
+    /// 本物が起動用アプリを通さずに開かれたら知らせる
     #[serde(default = "enabled")]
     pub auto_rejoin: bool,
+    #[serde(default)]
+    pub restart_on_split: bool,
 }
 
 fn enabled() -> bool {
@@ -393,23 +395,27 @@ impl DockMorph {
     }
 
     fn has_process_marker(pid: i32, marker: &[u8]) -> bool {
+        Self::process_marker(pid, marker).unwrap_or(false)
+    }
+
+    fn process_marker(pid: i32, marker: &[u8]) -> Option<bool> {
         let mut argmax: libc::c_int = 0;
         let mut len = std::mem::size_of::<libc::c_int>();
         let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
         if unsafe { libc::sysctl(mib.as_mut_ptr(), 2, (&raw mut argmax).cast(), &mut len, std::ptr::null_mut(), 0) } != 0 {
-            return false;
+            return None;
         }
         let mut buf = vec![0u8; argmax as usize];
         let mut len = buf.len();
         let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
         if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) } != 0 {
-            return false;
+            return None;
         }
         let area = &buf[..len];
         let own = pid.to_string();
-        area.windows(marker.len()).position(|w| w == marker).is_some_and(|at| {
+        Some(area.windows(marker.len()).position(|w| w == marker).is_some_and(|at| {
             area[at + marker.len()..].split(|b| *b == 0).next() == Some(own.as_bytes())
-        })
+        }))
     }
 
     /// bundle_id 以外の登録に、動くタイルにまとまって起動中のものがあるか。Dock を再起動するとそれらが分かれる
@@ -496,29 +502,45 @@ impl DockMorph {
         Some(if joined { TileState::Joined } else { TileState::Split })
     }
 
-    /// 本物が起動用アプリを通さずに開かれて、まだ起動した直後なら、そのプロセスの pid を返す。
+    /// 本物が起動用アプリを通さずに開かれて、まだ起動した直後なら、そのプロセスを返す。
     /// 自動で開き直してよいのは起動直後だけ。Dock の再起動で分かれた場合など、使っている最中のアプリは対象にしない
-    pub fn just_launched_outside(&self, entry: &Entry) -> Option<i32> {
+    pub fn just_launched_outside(&self, entry: &Entry) -> Option<(i32, (u64, u64))> {
         const FRESH_SECS: u64 = 20;
-        entry.animation.as_ref().filter(|a| a.direct && a.auto_rejoin)?;
+        entry.animation.as_ref().filter(|a| a.direct && (a.auto_rejoin || a.restart_on_split))?;
         let pid = Self::running_app(&entry.bundle_id, &self.target_path(entry).ok()?)?.processIdentifier();
-        let (started, _) = Self::process_start(pid)?;
+        let started = Self::process_start(pid)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-        (now.saturating_sub(started) <= FRESH_SECS && !Self::launched_by_launcher(pid)).then_some(pid)
+        (now.saturating_sub(started.0) <= FRESH_SECS && Self::process_marker(pid, LAUNCHER_ENV) == Some(false)).then_some((pid, started))
     }
 
     pub fn set_auto_rejoin(&self, bundle_id: &str, on: bool) -> Result<()> {
+        self.update_animation(bundle_id, |anim| anim.auto_rejoin = on)
+    }
+
+    pub fn set_restart_on_split(&self, bundle_id: &str, on: bool) -> Result<()> {
+        self.update_animation(bundle_id, |anim| anim.restart_on_split = on)
+    }
+
+    fn update_animation(&self, bundle_id: &str, update: impl FnOnce(&mut Animation)) -> Result<()> {
         let _lock = self.lock()?;
         let mut entries = self.load_entries()?;
         let entry = entries.iter_mut().find(|e| e.bundle_id == bundle_id).ok_or_else(|| anyhow!("{}", l!("未登録です: {bundle_id}", "Not registered: {bundle_id}")))?;
         let anim = entry.animation.as_mut().ok_or_else(|| anyhow!("{}", l!("Dock で動かす設定になっていません: {bundle_id}", "Animation in the Dock is not enabled: {bundle_id}")))?;
-        anim.auto_rejoin = on;
+        update(anim);
         self.save_entries(&entries)
     }
 
     /// 分かれたタイルを 1 つに戻す。起動中のプロセスを後から動くタイルに結び付ける方法はないので、アプリを終了して
     /// 起動用アプリから開き直す
     pub fn rejoin(&self, bundle_id: &str) -> Result<()> {
+        self.rejoin_process(bundle_id, None)
+    }
+
+    pub fn rejoin_if_recently_launched(&self, bundle_id: &str, pid: i32, started: (u64, u64)) -> Result<()> {
+        self.rejoin_process(bundle_id, Some((pid, started)))
+    }
+
+    fn rejoin_process(&self, bundle_id: &str, expected: Option<(i32, (u64, u64))>) -> Result<()> {
         let entries = self.load_entries()?;
         let entry = entries.iter().find(|e| e.bundle_id == bundle_id).ok_or_else(|| anyhow!("{}", l!("未登録です: {bundle_id}", "Not registered: {bundle_id}")))?;
         let anim = entry.animation.as_ref().ok_or_else(|| anyhow!("{}", l!("Dock で動かす設定になっていません: {}", "Animation in the Dock is not enabled: {}", entry.display_name())))?;
@@ -527,7 +549,20 @@ impl DockMorph {
         }
         let target = self.target_path(entry)?;
         Self::registered_app_info(&target, bundle_id)?;
-        if let Some(app) = Self::running_app(bundle_id, &target) {
+        Self::registered_app_info(&anim.launcher_path, &Self::launcher_id(bundle_id))?;
+        if expected.is_some() {
+            Self::run(Command::new("/usr/bin/codesign").arg("--verify").arg(&anim.launcher_path))?;
+        }
+        let running = Self::running_app(bundle_id, &target);
+        if expected.is_some_and(|process @ (pid, _)| {
+            !anim.restart_on_split
+                || pid == std::process::id() as i32
+                || running.as_ref().map(|app| app.processIdentifier()) != Some(pid)
+                || self.just_launched_outside(entry) != Some(process)
+        }) {
+            bail!("{}", tr("自動で開き直す条件を満たさなくなったため、終了しませんでした", "DockMorph no longer meets the conditions to reopen the app, so it did not quit it"));
+        }
+        if let Some(app) = running {
             let pid = app.processIdentifier();
             if !app.terminate() {
                 bail!("{}", l!("アプリに終了を頼めません: {}", "Cannot ask the app to quit: {}", entry.display_name()));
@@ -548,13 +583,19 @@ impl DockMorph {
         // 外では更新されないので、実行ファイルのプロセスを直接探す
         let executable = Self::executable(&target)?;
         let start = std::time::Instant::now();
-        while Self::pids_running(&executable).is_empty() {
+        loop {
+            let pids = Self::pids_running(&executable);
+            if !pids.is_empty() {
+                if expected.is_some() && !pids.into_iter().any(Self::launched_by_launcher) {
+                    bail!("{}", tr("アプリは開き直されましたが、動くタイルにまとまりませんでした", "The app reopened, but did not rejoin the animated tile"));
+                }
+                return Ok(());
+            }
             if start.elapsed() > std::time::Duration::from_secs(15) {
                 bail!("{}", l!("{} を開き直しましたが、15 秒たっても起動しません", "{} was reopened but has not started after 15 seconds", entry.display_name()));
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        Ok(())
     }
 
     fn executable(app: &Path) -> Result<PathBuf> {
@@ -1747,7 +1788,7 @@ impl DockMorph {
             fs::write(launcher.join(LAUNCHER_VERSION), Self::launcher_version(template)?)?;
             self.refresh_launcher(&entries[i], &launcher, direct)?;
             let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-            let mut anim = Animation { launcher_path: launcher.clone(), replaced_pin: false, direct, created, auto_rejoin: true };
+            let mut anim = Animation { launcher_path: launcher.clone(), replaced_pin: false, direct, created, auto_rejoin: true, restart_on_split: false };
             if pin {
                 let (_, mut dock) = Self::read_dock()?;
                 let source_url = Self::file_url(&entries[i].source_path)?;

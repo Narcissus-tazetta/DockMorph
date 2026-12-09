@@ -6,13 +6,14 @@ use crate::notify::Notifier;
 use gpui::{AppContext, Context, SharedString};
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 // 元アプリの更新でアイコンが消えるのを検知して付け直す間隔。FSEvents より単純で、xattr と Info.plist の読み取りだけなので軽い
 const SYNC_INTERVAL: Duration = Duration::from_secs(30);
 const BANNER_TIMEOUT: Duration = Duration::from_secs(4);
 // 本物が直接開かれたのを見つける間隔。起動中のアプリの一覧と、対象アプリのプロセス情報を読むだけ
 const TILE_WATCH_INTERVAL: Duration = Duration::from_secs(2);
+const REJOIN_COOLDOWN: Duration = Duration::from_secs(20);
 fn icon_guard_failure() -> &'static str {
     tr("Antigravity の起動中のアイコンを保持できません", "Cannot keep the icon of the running Antigravity")
 }
@@ -77,8 +78,10 @@ pub struct Store {
     pub busy: Option<(String, SharedString)>,
     /// busy の進み具合をどの行に出すか
     pub busy_job: DockJob,
-    /// 直接開かれたことを知らせたプロセス。同じプロセスについて何度も知らせないため
-    notified_split: HashMap<String, i32>,
+    /// 終了を拒否したプロセスに何度も終了を求めないため
+    handled_split: HashMap<String, i32>,
+    /// 自分で起動し直すアプリが別の PID になっても、すぐには再試行しない
+    last_auto_rejoin: HashMap<String, Instant>,
     notifier: Option<Notifier>,
     /// 通知を出せなかった理由。同じ理由を何度も出さないため
     notify_error: Option<String>,
@@ -108,7 +111,7 @@ impl Store {
         let mut store = Store {
             dm, items: vec![], banner: None, last_sync: None, issues: HashMap::new(), banner_seq: 0,
             ax_trusted: DockMorph::accessibility_trusted(), settings, busy: None, busy_job: DockJob::Animation,
-            notified_split: HashMap::new(), notifier, notify_error: None, syncing: false,
+            handled_split: HashMap::new(), last_auto_rejoin: HashMap::new(), notifier, notify_error: None, syncing: false,
             icon_guard_target: None, icon_guard_current: None,
             icon_guard_attempted: false, icon_guard_busy: false, icon_guard_issue: None,
             clearing_leftovers: false, leftover_error: None,
@@ -133,9 +136,6 @@ impl Store {
         store
     }
 
-    /// タイルの状態を画面へ出し、本物が起動用アプリを通さずに開かれたら知らせる。
-    /// 自動では終了させない。書類や引数(Finder でのダブルクリック、ターミナルからの起動)を付けて開かれた場合、
-    /// 開き直すとそれが失われるため。開き直すかは利用者が通知・バナー・メニューの「まとめ直す」で選ぶ
     fn watch_tiles(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
@@ -154,9 +154,9 @@ impl Store {
             self.clear_leftovers(cx);
         }
         // 分かれていないアプリの通知は、もう意味がないので取り下げる
-        let resolved: Vec<String> = self.notified_split.keys().filter(|id| !self.item(id).is_some_and(|i| i.split())).cloned().collect();
+        let resolved: Vec<String> = self.handled_split.keys().filter(|id| !self.item(id).is_some_and(|i| i.split())).cloned().collect();
         for id in resolved {
-            self.notified_split.remove(&id);
+            self.handled_split.remove(&id);
             if let Some(n) = &self.notifier {
                 n.withdraw(&id);
             }
@@ -165,23 +165,34 @@ impl Store {
             }
         }
         self.update_icon_guard(cx);
-        let found: Vec<(String, String, i32)> = self
+        self.last_auto_rejoin.retain(|_, last| last.elapsed() < REJOIN_COOLDOWN);
+        let found: Vec<_> = self
             .items
             .iter()
             .filter_map(|i| {
-                let pid = self.dm.just_launched_outside(&i.entry)?;
-                (self.notified_split.get(&i.entry.bundle_id) != Some(&pid)).then(|| (i.entry.bundle_id.clone(), i.name.to_string(), pid))
+                let animation = i.entry.animation.as_ref()?;
+                let (pid, started) = self.dm.just_launched_outside(&i.entry)?;
+                (self.handled_split.get(&i.entry.bundle_id) != Some(&pid))
+                    .then(|| (i.entry.bundle_id.clone(), i.name.to_string(), (pid, started), animation.restart_on_split))
             })
             .collect();
-        for (id, name, pid) in found {
-            self.notified_split.insert(id.clone(), pid);
+        for (id, name, process @ (pid, _), auto_restart) in found {
+            self.handled_split.insert(id.clone(), pid);
+            if auto_restart && !self.last_auto_rejoin.contains_key(&id) {
+                self.rejoin_impl(&id, Some(process), cx);
+                break;
+            }
             if let Some(n) = &self.notifier {
                 n.split(&id, &name);
             }
             self.notify_with(
                 Level::Warn,
                 l!("{name} のタイルが分かれました", "{name} has a separate tile"),
-                Some(tr("起動用アプリを通さずに開かれたため、動かないタイルが別に出ています。「まとめ直す」でアプリを終了して開き直すと 1 つに戻ります(開いていた書類は開き直されません)", "It was opened without the launcher app, so a non-animated tile appears separately. \"Rejoin\" quits and reopens the app to return to a single tile (documents it opened are not reopened)").into()),
+                Some(if auto_restart {
+                    tr("開き直した直後にまたタイルが分かれたため、自動で開き直すのを止めました。「まとめ直す」で手動で試せます", "The tile split again shortly after reopening, so DockMorph stopped restarting it automatically. Use \"Rejoin\" to try again manually.")
+                } else {
+                    tr("起動用アプリを通さずに開かれたため、動かないタイルが別に出ています。「まとめ直す」でアプリを終了して開き直すと 1 つに戻ります(開いていた書類は開き直されません)", "It was opened without the launcher app, so a non-animated tile appears separately. \"Rejoin\" quits and reopens the app to return to a single tile (documents it opened are not reopened)")
+                }.into()),
                 Some(BannerAction::Rejoin(id)),
                 cx,
             );
@@ -296,11 +307,25 @@ impl Store {
     }
 
     pub fn set_auto_rejoin(&mut self, bundle_id: &str, on: bool, cx: &mut Context<Self>) {
+        self.set_animation_preference(bundle_id, on, DockMorph::set_auto_rejoin, cx);
+    }
+
+    pub fn set_restart_on_split(&mut self, bundle_id: &str, on: bool, cx: &mut Context<Self>) {
+        self.set_animation_preference(bundle_id, on, DockMorph::set_restart_on_split, cx);
+    }
+
+    fn set_animation_preference(
+        &mut self,
+        bundle_id: &str,
+        on: bool,
+        save: fn(&DockMorph, &str, bool) -> anyhow::Result<()>,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy.is_some() {
             self.notify(Level::Info, tr("Dock の更新中です", "The Dock is being updated"), Some(tr("完了してから操作してください", "Wait until it finishes").into()), cx);
             return ;
         }
-        let result = self.dm.set_auto_rejoin(bundle_id, on);
+        let result = save(&self.dm, bundle_id, on);
         self.reload(cx);
         if let Err(e) = result {
             self.notify(Level::Error, tr("設定を変えられません", "Cannot change the setting"), Some(format!("{e:#}")), cx);
@@ -691,6 +716,10 @@ impl Store {
     /// 分かれたタイルを 1 つに戻す。アプリを終了して起動用アプリから開き直す
     /// 通知やメニューからも呼ばれるので、ウィンドウが閉じていても結果が分かるよう、失敗は通知センターにも出す
     pub fn rejoin(&mut self, bundle_id: &str, cx: &mut Context<Self>) {
+        self.rejoin_impl(bundle_id, None, cx);
+    }
+
+    fn rejoin_impl(&mut self, bundle_id: &str, process: Option<(i32, (u64, u64))>, cx: &mut Context<Self>) {
         let name = self.item(bundle_id).map(|i| i.name.to_string()).unwrap_or_else(|| bundle_id.to_string());
         if self.busy.is_some() {
             let detail = tr("Dock の更新が終わってから、もう一度「まとめ直す」を押してください", "Press \"Rejoin\" again after the Dock update finishes");
@@ -700,22 +729,31 @@ impl Store {
             return self.notify(Level::Info, tr("Dock の更新中です", "The Dock is being updated"), Some(detail.into()), cx);
         }
         let id = bundle_id.to_string();
+        let completed_id = id.clone();
         self.run_dock_job(
             bundle_id,
             DockJob::Rejoin,
             tr("アプリを終了して、起動用アプリから開き直しています…", "Quitting the app and reopening it from the launcher app…"),
-            move |dm| dm.rejoin(&id),
-            move |this, result, cx| match result {
-                Ok(()) => {
-                    this.notify(Level::Success, l!("{name} のタイルを 1 つにまとめました", "Merged the tiles of {name} into one"), None, cx);
-                    this.clear_leftovers(cx);
+            move |dm| match process {
+                Some((pid, started)) => dm.rejoin_if_recently_launched(&id, pid, started),
+                None => dm.rejoin(&id),
+            },
+            move |this, result, cx| {
+                if process.is_some() {
+                    this.last_auto_rejoin.insert(completed_id, Instant::now());
                 }
-                Err(e) => {
-                    let title = l!("{name} のタイルをまとめられません", "Cannot merge the tiles of {name}");
-                    if let Some(n) = &this.notifier {
-                        n.message(&title, &format!("{e:#}"));
+                match result {
+                    Ok(()) => {
+                        this.notify(Level::Success, l!("{name} のタイルを 1 つにまとめました", "Merged the tiles of {name} into one"), None, cx);
+                        this.clear_leftovers(cx);
                     }
-                    this.notify(Level::Error, title, Some(format!("{e:#}")), cx);
+                    Err(e) => {
+                        let title = l!("{name} のタイルをまとめられません", "Cannot merge the tiles of {name}");
+                        if let Some(n) = &this.notifier {
+                            n.message(&title, &format!("{e:#}"));
+                        }
+                        this.notify(Level::Error, title, Some(format!("{e:#}")), cx);
+                    }
                 }
             },
             cx,
